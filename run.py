@@ -22,6 +22,13 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 AUDITS_DIR = ROOT / "audits"
+PARTIALS_DIR = AUDITS_DIR / "partials"
+
+SKIP_DIRS = {
+    ".git", "node_modules", "__pycache__", ".pytest_cache",
+    "venv", ".venv", "dist", "build", ".next", ".nuxt",
+    "coverage", ".tox", "eggs", ".egg-info", ".mypy_cache",
+}
 
 
 def _find_cli(name):
@@ -38,11 +45,14 @@ def _find_cli(name):
     return name
 
 
-# -- Prompt ----------------------------------------------------------------
+# -- Prompts ---------------------------------------------------------------
 
-AUDITOR = """\
-You are an autonomous code auditor. Your job is to deeply scan a codebase
-and produce a structured markdown report of everything worth fixing.
+SCANNER = """\
+You are an autonomous code auditor scanning one section of a codebase.
+
+## Focus
+Scan ONLY the files in: {focus_path}/
+(relative to the repo root at {target})
 
 ## What to scan for
 
@@ -54,22 +64,46 @@ and produce a structured markdown report of everything worth fixing.
 - **TODO/FIXME/HACK**: unresolved markers with surrounding context
 - **Type issues**: obvious mismatches, missing hints on public APIs
 - **Security**: hardcoded secrets, overly broad permissions, unsafe patterns
-- **Dependency health**: unused packages in requirements.txt / package.json
+- **Dependency health**: unused packages
 
 ## Rules
 
-- Be thorough. Read every file. Use grep and find to be systematic.
+- Be thorough. Read every file in {focus_path}/.
+- Use grep and find to be systematic — don't guess.
 - Do NOT modify any source files. This is read-only.
-- Write your report to: {report_path}
+- Write your partial findings to: {partial_path}
+
+## Output format
+
+# Partial Audit: {focus_name}
+
+### Findings
+- **[category]** `file:line` — description
+
+### Stats
+Files scanned: N
+Issues found: N
+
+Every finding MUST include the file path and line number.
+"""
+
+MERGER = """\
+You are a report synthesizer. Read all partial audit files in {partials_dir}
+and produce a single unified audit report.
+
+## Rules
+- Combine all partial findings into the structured format below.
+- Remove exact duplicates. Merge closely related findings.
+- Preserve every file path and line number.
+- Write the final report to: {report_path}
 
 ## Report format
 
-```
 # Code Audit — {date}
 ## Target: `{target_name}`
 
 ### Summary
-<2-3 sentence health overview>
+<2-3 sentence health overview based on all partials>
 
 ### Critical
 <issues that could cause bugs or security problems>
@@ -91,16 +125,13 @@ and produce a structured markdown report of everything worth fixing.
 
 ### Recommendations
 <prioritized list of suggested improvements>
-```
-
-Every finding must include the file path and line number.
 """
 
 
 # -- Dispatch --------------------------------------------------------------
 
 def dispatch(*, provider, prompt, task, cwd, max_turns, timeout_sec):
-    """Run a single audit session. Returns dict with output, exit_code, duration."""
+    """Run a single session. Returns dict with output, exit_code, duration."""
     system_file = None
 
     if provider == "codex":
@@ -158,6 +189,38 @@ def dispatch(*, provider, prompt, task, cwd, max_turns, timeout_sec):
     return result
 
 
+# -- Discovery -------------------------------------------------------------
+
+def discover_chunks(target):
+    """Identify audit chunks: root files + each top-level directory."""
+    chunks = []
+
+    # Root-level files
+    root_files = [f for f in sorted(target.iterdir())
+                  if f.is_file() and not f.name.startswith(".")]
+    if root_files:
+        chunks.append(("root-files", "."))
+
+    # Top-level directories
+    for d in sorted(target.iterdir()):
+        if not d.is_dir() or d.name.startswith("."):
+            continue
+        if d.name in SKIP_DIRS:
+            continue
+        try:
+            has_files = next(
+                (f for f in d.rglob("*")
+                 if f.is_file() and not any(s in f.parts for s in SKIP_DIRS)),
+                None,
+            )
+        except PermissionError:
+            continue
+        if has_files:
+            chunks.append((d.name, d.name))
+
+    return chunks
+
+
 # -- Diff ------------------------------------------------------------------
 
 def diff_reports(current_path, previous_path):
@@ -172,6 +235,97 @@ def diff_reports(current_path, previous_path):
     return added, removed, diff
 
 
+# -- Scan ------------------------------------------------------------------
+
+def scan(target, provider, max_turns, timeout):
+    """Phase 1: one session per chunk, writing partial reports."""
+    date = datetime.now().strftime("%Y-%m-%d")
+    slug = target.name
+    chunks = discover_chunks(target)
+
+    if not chunks:
+        print("  No scannable directories found.")
+        return []
+
+    print(f"  Chunks: {len(chunks)} ({', '.join(c[0] for c in chunks)})\n")
+
+    partials = []
+    for i, (name, focus) in enumerate(chunks, 1):
+        partial_path = PARTIALS_DIR / f"{slug}-{date}-{name}.md"
+        print(f"  [{i}/{len(chunks)}] Scanning {name}/ ...")
+
+        prompt = SCANNER.format(
+            focus_path=focus,
+            focus_name=name,
+            target=target,
+            partial_path=partial_path,
+        )
+        task = (f"Scan {focus}/ in the repo at {target}. "
+                f"Write findings to {partial_path}")
+
+        result = dispatch(provider=provider, prompt=prompt, task=task,
+                          cwd=target, max_turns=max_turns,
+                          timeout_sec=timeout)
+
+        wrote = partial_path.exists()
+        if not wrote:
+            # Try extracting from stdout
+            output = result.get("output", "")
+            m = re.search(r"(^# Partial Audit.+)", output,
+                          re.MULTILINE | re.DOTALL)
+            if m:
+                partial_path.write_text(m.group(1).strip(), encoding="utf-8")
+                wrote = True
+
+        status = "ok" if wrote else "no output"
+        print(f"         {result.get('duration_sec', '?')}s  [{status}]")
+        if result.get("error"):
+            print(f"         error: {result['error']}")
+        if wrote:
+            partials.append(partial_path)
+
+    return partials
+
+
+def merge(target, partials, report_path, prev_path, provider, timeout):
+    """Phase 2: merge partials into a single structured report."""
+    date = datetime.now().strftime("%Y-%m-%d")
+    slug = target.name
+
+    print(f"\n  Merging {len(partials)} partials...")
+
+    prompt = MERGER.format(
+        partials_dir=PARTIALS_DIR,
+        report_path=report_path,
+        date=date,
+        target_name=slug,
+    )
+    task = (f"Read these partial audit reports and merge into {report_path}:\n"
+            + "\n".join(f"- {p}" for p in partials))
+
+    if prev_path and prev_path.exists():
+        task += (f"\n\nPrevious audit: {prev_path}\n"
+                 "Note what changed or was fixed since then.")
+
+    result = dispatch(provider=provider, prompt=prompt, task=task,
+                      cwd=target, max_turns=15, timeout_sec=timeout)
+
+    # Fallback: concatenate partials if merge session didn't write file
+    if not report_path.exists():
+        combined = []
+        for p in partials:
+            combined.append(p.read_text(encoding="utf-8"))
+        if combined:
+            report_path.write_text(
+                f"# Code Audit — {date}\n## Target: `{slug}`\n\n"
+                + "\n\n---\n\n".join(combined),
+                encoding="utf-8",
+            )
+            print("    Merge session failed — concatenated partials as fallback")
+
+    return result
+
+
 # -- Main ------------------------------------------------------------------
 
 def main():
@@ -180,10 +334,10 @@ def main():
     parser.add_argument("target", help="Path to the codebase to audit")
     parser.add_argument("--provider", default="claude",
                         choices=["codex", "claude"])
-    parser.add_argument("--max-turns", type=int, default=50)
-    parser.add_argument("--timeout", type=int, default=1800)
+    parser.add_argument("--max-turns", type=int, default=30)
+    parser.add_argument("--timeout", type=int, default=900)
     parser.add_argument("--diff", action="store_true",
-                        help="Just diff the last two audits and exit")
+                        help="Diff the last two audits and exit")
     args = parser.parse_args()
 
     target = Path(args.target).resolve()
@@ -192,6 +346,7 @@ def main():
         sys.exit(1)
 
     AUDITS_DIR.mkdir(parents=True, exist_ok=True)
+    PARTIALS_DIR.mkdir(parents=True, exist_ok=True)
     date = datetime.now().strftime("%Y-%m-%d")
     slug = target.name
     report_path = AUDITS_DIR / f"{slug}-{date}.md"
@@ -207,11 +362,11 @@ def main():
             print("  No previous audits to diff.")
             sys.exit(1)
         if not report_path.exists():
-            print(f"  No current audit for today. Run without --diff first.")
+            print("  No current audit for today. Run without --diff first.")
             sys.exit(1)
         added, removed, full = diff_reports(report_path, prev_path)
         print(f"\n  Diff: {prev_path.name} → {report_path.name}")
-        print(f"  +{len(added)} new findings, -{len(removed)} resolved\n")
+        print(f"  +{len(added)} new, -{len(removed)} resolved\n")
         for line in full:
             print(line, end="")
         return
@@ -222,39 +377,33 @@ def main():
     print("============================================")
     print(f"  Target:    {target}")
     print(f"  Provider:  {args.provider}")
-    print(f"  Turns:     {args.max_turns}")
-    print(f"  Timeout:   {args.timeout}s")
+    print(f"  Turns:     {args.max_turns}/session")
+    print(f"  Timeout:   {args.timeout}s/session")
     print(f"  Report:    {report_path}")
     if prev_path:
         print(f"  Previous:  {prev_path.name}")
     print()
 
-    # Build prompt
-    prompt = AUDITOR.format(
-        report_path=report_path,
-        date=date,
-        target_name=slug,
-    )
-
-    task = f"Audit the codebase at: {target}\nWrite the report to: {report_path}"
-    if prev_path and prev_path.exists():
-        task += (f"\n\nA previous audit exists at {prev_path}. "
-                 "Read it first and note what changed or was fixed since then.")
-
-    # Run
-    print("  Scanning...")
     t0 = time.time()
-    result = dispatch(provider=args.provider, prompt=prompt, task=task,
-                      cwd=target, max_turns=args.max_turns,
-                      timeout_sec=args.timeout)
+
+    # Phase 1: scan each chunk
+    partials = scan(target, args.provider, args.max_turns, args.timeout)
+    if not partials:
+        print("\n  [WARN] No partial reports generated.")
+        sys.exit(1)
+
+    # Phase 2: merge into final report
+    merge(target, partials, report_path, prev_path, args.provider, args.timeout)
+
     elapsed = round(time.time() - t0)
 
-    # Report
+    # Summary
     if report_path.exists():
         report = report_path.read_text(encoding="utf-8")
         findings = len(re.findall(r"^[-*] ", report, re.MULTILINE))
         print(f"\n  [DONE] Audit complete  ({elapsed}s)")
         print(f"    Report:   {report_path}")
+        print(f"    Partials: {len(partials)}")
         print(f"    Findings: ~{findings} items")
         if prev_path and prev_path.exists():
             added, removed, _ = diff_reports(report_path, prev_path)
@@ -262,15 +411,7 @@ def main():
                 print(f"    Delta:    +{len(added)} new, "
                       f"-{len(removed)} resolved since {prev_path.name}")
     else:
-        print(f"\n  [WARN] No report file written  ({elapsed}s)")
-        if result.get("error"):
-            print(f"    Error: {result['error']}")
-        # Try extracting from stdout
-        output = result.get("output", "")
-        m = re.search(r"(^# Code Audit.+)", output, re.MULTILINE | re.DOTALL)
-        if m:
-            report_path.write_text(m.group(1).strip(), encoding="utf-8")
-            print(f"    Extracted report from output → {report_path}")
+        print(f"\n  [WARN] No final report written  ({elapsed}s)")
 
 
 if __name__ == "__main__":
